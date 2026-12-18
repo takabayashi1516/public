@@ -5,15 +5,20 @@
 入力Excel（タスク一覧・デバイス一覧）を読み込み、
 完了日・PC台数の指定に基づいてバッチ（タスクグループ）化およびPC割当を行い、
 合計所要時間が均等になるようなスケジュールExcelを出力します。
+
+特徴:
+- 同じPCに接続するデバイスセットを極力変えない（同一デバイスセットのタスクを同一PCに集約）
+- 完了日・PC台数の制約検証とエラー出力
+- PC台数のみ指定時は最短終了時間を維持した最小PC台数を自動採用
+- 入力Excelの注釈行（※ / ・ 等）を自動スキップ
 """
 
 import argparse
 import datetime
-import math
 import re
 import sys
 import unicodedata
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, FrozenSet, List, Optional, Tuple
 
 import openpyxl
 from openpyxl.chart import BarChart, Reference
@@ -79,6 +84,8 @@ def load_input_excel(file_path: str) -> Tuple[List[Dict], Dict[str, int]]:
         if not row or not row[0]:
             continue
         dev_name = normalize_str(row[0])
+        if dev_name.startswith(("※", "・", "#")):
+            continue
         count = int(row[1]) if row[1] is not None else 0
         devices[dev_name] = count
 
@@ -88,16 +95,18 @@ def load_input_excel(file_path: str) -> Tuple[List[Dict], Dict[str, int]]:
         if not row or not row[0]:
             continue
         task_name = normalize_str(row[0])
-        raw_devs = normalize_str(row[1]) if row[1] else ""
+        if task_name.startswith(("※", "・", "#")):
+            continue
+        raw_devs = normalize_str(row[1]) if len(row) > 1 and row[1] else ""
         dev_list = [normalize_str(d) for d in re.split(r"[,、]", raw_devs) if d.strip()]
-        continuous_str = normalize_str(row[2]) if len(row) > 2 else "可"
+        continuous_str = normalize_str(row[2]) if len(row) > 2 and row[2] else "可"
         is_continuous = continuous_str == "可"
         duration_sec = parse_duration_to_seconds(row[3] if len(row) > 3 else 0)
 
         tasks.append({
             "name": task_name,
             "devices": dev_list,
-            "unique_devices": set(dev_list),
+            "unique_devices": frozenset(dev_list),
             "continuous": is_continuous,
             "duration_sec": duration_sec,
         })
@@ -105,28 +114,115 @@ def load_input_excel(file_path: str) -> Tuple[List[Dict], Dict[str, int]]:
     return tasks, devices
 
 
+def build_batches_for_pc(pc_tasks: List[Dict], pc_id: str) -> List[Dict]:
+    """
+    同一PC内のタスクをバッチ（タスクグループ）化する。
+    - 連続実行「可」は極力1つのバッチにまとめる
+    - 連続実行「不可」はバッチ最後尾につなげる
+    """
+    cont_tasks = [t for t in pc_tasks if t["continuous"]]
+    non_cont_tasks = [t for t in pc_tasks if not t["continuous"]]
+
+    batches: List[List[Dict]] = []
+    if cont_tasks:
+        batches.append(list(cont_tasks))
+
+    for nt in non_cont_tasks:
+        placed = False
+        for b in batches:
+            if b and b[-1]["continuous"]:
+                b.append(nt)
+                placed = True
+                break
+        if not placed:
+            batches.append([nt])
+
+    pc_dev_set = sorted(list({d for t in pc_tasks for d in t["unique_devices"]}))
+    pc_dev_str = ",".join(pc_dev_set)
+
+    group_rows = []
+    for idx, batch in enumerate(batches, start=1):
+        g_name = f"{pc_id}_{idx}"
+        t_names = ",".join(t["name"] for t in batch)
+        b_sec = sum(t["duration_sec"] for t in batch)
+        flags = ",".join("可" if t["continuous"] else "不可" for t in batch)
+        group_rows.append({
+            "group": g_name,
+            "pc": pc_id,
+            "tasks": t_names,
+            "duration_sec": b_sec,
+            "duration_str": format_seconds(b_sec),
+            "devices": pc_dev_str,  # PCに接続するデバイスセットを固定表示
+            "flags": flags,
+        })
+    return group_rows
+
+
 def simulate_assignment(
     tasks: List[Dict], num_pcs: int, devices: Dict[str, int]
-) -> Tuple[List[Dict], List[Dict], int]:
+) -> Tuple[List[Dict], List[Dict], int, List[str]]:
     """
-    指定されたPC台数（num_pcs）でLPT法による割当とバッチ化を行い、
-    全PCの最大合計所要時間（最短終了時間までの所要秒数）を返す。
+    同じPCに接続するデバイスセットを変えないようにタスクをPCへ割り当てる。
+    1. 同一デバイスセット（frozenset）ごとにタスクをまとめる。
+    2. 各デバイスセットの塊を、現在の合計所要時間が最小のPCへ割り当てる（LPT法）。
+       ※ すでに同じデバイスセットが割り当てられているPCがあれば優先して合流させる。
+    3. PC台数がデバイスセット数より少ない場合のみ、最小追加デバイス数のPCへ統合する。
     """
-    sorted_tasks = sorted(
-        tasks,
-        key=lambda t: (t["duration_sec"], len(t["unique_devices"])),
+    warnings: List[str] = []
+
+    # デバイスセットごとにタスクをグループ化
+    clusters_map: Dict[FrozenSet[str], List[Dict]] = {}
+    for t in tasks:
+        clusters_map.setdefault(t["unique_devices"], []).append(t)
+
+    # 合計所要時間の降順でクラスタをソート
+    clusters = sorted(
+        clusters_map.items(),
+        key=lambda item: sum(t["duration_sec"] for t in item[1]),
         reverse=True,
     )
 
-    pc_buckets = [{"pc_id": f"PC{i+1}", "tasks": [], "total_sec": 0} for i in range(num_pcs)]
+    pc_buckets = [
+        {
+            "pc_id": f"PC{i+1}",
+            "tasks": [],
+            "total_sec": 0,
+            "device_set": set(),  # type: ignore
+        }
+        for i in range(num_pcs)
+    ]
 
-    for task in sorted_tasks:
-        best_pc = min(pc_buckets, key=lambda p: p["total_sec"])
-        best_pc["tasks"].append(task)
-        best_pc["total_sec"] += task["duration_sec"]
+    for dev_set, cluster_tasks in clusters:
+        cluster_sec = sum(t["duration_sec"] for t in cluster_tasks)
 
-    group_rows = []
-    pc_rows = []
+        # 1. すでに同じデバイスセットを持つPCがあれば、その中で最小負荷のPCを選択
+        exact_pcs = [p for p in pc_buckets if p["device_set"] == dev_set]
+        if exact_pcs:
+            chosen = min(exact_pcs, key=lambda p: p["total_sec"])
+        else:
+            # 2. まだデバイスセットが未設定の空きPCがあれば割り当て（デバイスセットを固定）
+            empty_pcs = [p for p in pc_buckets if not p["device_set"]]
+            if empty_pcs:
+                chosen = empty_pcs[0]
+                chosen["device_set"] = set(dev_set)
+            else:
+                # 3. PC台数が不足している場合：追加デバイス数が最小、かつ合計時間が最小のPCへ統合
+                chosen = min(
+                    pc_buckets,
+                    key=lambda p: (len(dev_set - p["device_set"]), p["total_sec"]),
+                )
+                added = sorted(list(dev_set - chosen["device_set"]))
+                if added:
+                    warnings.append(
+                        f"{chosen['pc_id']} の接続デバイスセットに {', '.join(added)} を追加しました（PC台数上限のため）。"
+                    )
+                chosen["device_set"].update(dev_set)
+
+        chosen["tasks"].extend(cluster_tasks)
+        chosen["total_sec"] += cluster_sec
+
+    group_rows: List[Dict] = []
+    pc_rows: List[Dict] = []
     makespan_sec = 0
 
     for pc in pc_buckets:
@@ -135,64 +231,20 @@ def simulate_assignment(
         if pc["total_sec"] > makespan_sec:
             makespan_sec = pc["total_sec"]
 
-        cont_tasks = [t for t in pc_tasks if t["continuous"]]
-        non_cont_tasks = [t for t in pc_tasks if not t["continuous"]]
+        pc_groups = build_batches_for_pc(pc_tasks, pc_id)
+        group_rows.extend(pc_groups)
 
-        batches: List[List[Dict]] = []
-
-        if cont_tasks:
-            current_batch: List[Dict] = []
-            for t in cont_tasks:
-                needed = set()
-                for bt in current_batch:
-                    needed.update(bt["unique_devices"])
-                needed.update(t["unique_devices"])
-                valid = all(devices.get(d, 0) >= 1 for d in needed)
-                if valid or not current_batch:
-                    current_batch.append(t)
-                else:
-                    batches.append(current_batch)
-                    current_batch = [t]
-            if current_batch:
-                batches.append(current_batch)
-
-        for nt in non_cont_tasks:
-            placed = False
-            for b in batches:
-                if b and b[-1]["continuous"]:
-                    b.append(nt)
-                    placed = True
-                    break
-            if not placed:
-                batches.append([nt])
-
-        group_names = []
-        for idx, batch in enumerate(batches, start=1):
-            g_name = f"{pc_id}_{idx}"
-            group_names.append(g_name)
-            t_names = ",".join(t["name"] for t in batch)
-            b_sec = sum(t["duration_sec"] for t in batch)
-            b_devs = sorted(list({d for t in batch for d in t["unique_devices"]}))
-            flags = ",".join("可" if t["continuous"] else "不可" for t in batch)
-
-            group_rows.append({
-                "group": g_name,
-                "pc": pc_id,
-                "tasks": t_names,
-                "duration_sec": b_sec,
-                "duration_str": format_seconds(b_sec),
-                "devices": ",".join(b_devs),
-                "flags": flags,
-            })
-
+        group_names = [g["group"] for g in pc_groups]
+        dev_str = ",".join(sorted(list(pc["device_set"])))
         pc_rows.append({
             "pc": pc_id,
             "groups": ",".join(group_names) if group_names else "-",
+            "devices": dev_str,
             "total_sec": pc["total_sec"],
             "total_str": format_seconds(pc["total_sec"]),
         })
 
-    return group_rows, pc_rows, makespan_sec
+    return group_rows, pc_rows, makespan_sec, warnings
 
 
 def resolve_pcs_and_validate(
@@ -226,10 +278,7 @@ def resolve_pcs_and_validate(
                 f"エラー: 完了日({deadline_str})が開始日({start_dt.strftime('%Y-%m-%d')})以前のため間に合いません。"
             )
 
-        # 1. タスク単位で完了日に間に合わないタスクがあるかチェック
-        over_tasks = [
-            t for t in tasks if t["duration_sec"] > available_sec
-        ]
+        over_tasks = [t for t in tasks if t["duration_sec"] > available_sec]
         if over_tasks:
             details = "、".join(
                 f"{t['name']}(所要:{format_seconds(t['duration_sec'])})"
@@ -240,32 +289,29 @@ def resolve_pcs_and_validate(
                 f"完了できないタスクがあります -> {details}"
             )
 
-    total_sec = sum(t["duration_sec"] for t in tasks)
-    max_possible_pcs = len(tasks)
+    distinct_clusters = len({t["unique_devices"] for t in tasks})
+    max_possible_pcs = max(1, min(len(tasks), distinct_clusters))
 
     # ケースA: PC台数のみ指定（完了日なし）
-    # 最短の終了時間（makespan最小）を達成できる範囲で、PC台数を最小化する
     if num_pcs_arg is not None and deadline_dt is None:
         if num_pcs_arg < 1:
             raise ValueError("エラー: PC台数は1以上を指定してください。")
-        upper_pcs = min(num_pcs_arg, max_possible_pcs)
-        # upper_pcs での最短終了時間（makespan）を求める
-        _, _, best_makespan = simulate_assignment(tasks, upper_pcs, devices)
-        # best_makespan 以下を達成できる最小のPC台数を探索
+        upper_pcs = num_pcs_arg
+        _, _, best_makespan, _ = simulate_assignment(tasks, upper_pcs, devices)
         chosen_pcs = upper_pcs
         for k in range(1, upper_pcs + 1):
-            _, _, mk = simulate_assignment(tasks, k, devices)
+            _, _, mk, _ = simulate_assignment(tasks, k, devices)
             if mk <= best_makespan:
                 chosen_pcs = k
                 break
         return chosen_pcs, None, None, start_dt
 
-    # ケースB: 完了日指定あり（PC台数指定あり／なし）
+    # ケースB: 完了日指定あり
     if deadline_dt is not None and available_sec is not None:
         if num_pcs_arg is not None:
             if num_pcs_arg < 1:
                 raise ValueError("エラー: PC台数は1以上を指定してください。")
-            _, _, makespan_sec = simulate_assignment(tasks, num_pcs_arg, devices)
+            _, _, makespan_sec, _ = simulate_assignment(tasks, num_pcs_arg, devices)
             if makespan_sec > available_sec:
                 raise ValueError(
                     f"エラー: 指定されたPC台数({num_pcs_arg}台)では完了日({deadline_str})に間に合いません"
@@ -274,9 +320,8 @@ def resolve_pcs_and_validate(
                 )
             return num_pcs_arg, available_sec, deadline_dt, start_dt
         else:
-            # 完了日のみ指定：完了日までに終わる最小のPC台数を探索
             for k in range(1, max_possible_pcs + 1):
-                _, _, makespan_sec = simulate_assignment(tasks, k, devices)
+                _, _, makespan_sec, _ = simulate_assignment(tasks, k, devices)
                 if makespan_sec <= available_sec:
                     return k, available_sec, deadline_dt, start_dt
             raise ValueError(
@@ -284,11 +329,11 @@ def resolve_pcs_and_validate(
                 f"（利用可能時間:{format_seconds(available_sec)}）。"
             )
 
-    # ケースC: どちらも指定なし
-    default_pcs = min(2, max_possible_pcs)
-    _, _, best_makespan = simulate_assignment(tasks, default_pcs, devices)
+    # ケースC: どちらも指定なし（デバイスセット数に合わせて最小PC台数を算出）
+    default_pcs = max_possible_pcs
+    _, _, best_makespan, _ = simulate_assignment(tasks, default_pcs, devices)
     for k in range(1, default_pcs + 1):
-        _, _, mk = simulate_assignment(tasks, k, devices)
+        _, _, mk, _ = simulate_assignment(tasks, k, devices)
         if mk <= best_makespan:
             return k, None, None, start_dt
 
@@ -301,7 +346,6 @@ def export_output_excel(
     pc_rows: List[Dict],
     devices: Dict[str, int],
     target_limit_sec: Optional[int],
-    deadline_dt: Optional[datetime.datetime],
 ):
     """スケジュール結果を体裁良くExcelファイルに出力"""
     wb = openpyxl.Workbook()
@@ -319,7 +363,7 @@ def export_output_excel(
     # 1. PCサマリーシート
     ws_pc = wb.active
     ws_pc.title = "PCサマリー"
-    headers_pc = ["PC", "タスクグループリスト", "合計所要時間", "合計時間(h)"]
+    headers_pc = ["PC", "接続デバイスセット", "タスクグループリスト", "合計所要時間", "合計時間(h)"]
     if target_limit_sec is not None:
         headers_pc.append("完了日判定")
 
@@ -334,7 +378,7 @@ def export_output_excel(
 
     for r_idx, row in enumerate(pc_rows, start=2):
         hours_val = round(row["total_sec"] / 3600, 2)
-        vals = [row["pc"], row["groups"], row["total_str"], hours_val]
+        vals = [row["pc"], row["devices"], row["groups"], row["total_str"], hours_val]
         status = ""
         if target_limit_sec is not None:
             status = "期限内" if row["total_sec"] <= target_limit_sec else "超過"
@@ -347,8 +391,11 @@ def export_output_excel(
             cell.fill = fill
             cell.font = BODY_FONT
             cell.border = BORDER
-            cell.alignment = Alignment(horizontal="center", vertical="center")
-            if c_idx == 5:
+            cell.alignment = Alignment(
+                horizontal="left" if c_idx in (2, 3) else "center",
+                vertical="center",
+            )
+            if c_idx == 6:
                 cell.fill = OK_FILL if status == "期限内" else WARN_FILL
         ws_pc.row_dimensions[r_idx].height = 22
 
@@ -356,14 +403,14 @@ def export_output_excel(
     chart.type = "col"
     chart.title = "PC別 合計所要時間 (時間)"
     chart.y_axis.title = "時間 (h)"
-    data = Reference(ws_pc, min_col=4, min_row=1, max_row=len(pc_rows) + 1)
+    data = Reference(ws_pc, min_col=5, min_row=1, max_row=len(pc_rows) + 1)
     cats = Reference(ws_pc, min_col=1, min_row=2, max_row=len(pc_rows) + 1)
     chart.add_data(data, titles_from_data=True)
     chart.set_categories(cats)
     chart.legend = None
     ws_pc.add_chart(chart, f"A{len(pc_rows) + 4}")
 
-    pc_widths = [14, 30, 18, 16, 14]
+    pc_widths = [14, 34, 30, 18, 16, 14]
     for i, w in enumerate(pc_widths[: len(headers_pc)], start=1):
         ws_pc.column_dimensions[get_column_letter(i)].width = w
 
@@ -373,7 +420,7 @@ def export_output_excel(
         "PC（タスクグループ）",
         "タスクリスト",
         "合計所要時間",
-        "必要デバイス（重複除く）",
+        "PC接続デバイスセット",
         "各タスク連続実行",
     ]
     ws_grp.append(headers_grp)
@@ -406,13 +453,13 @@ def export_output_excel(
             )
         ws_grp.row_dimensions[r_idx].height = 22
 
-    grp_widths = [24, 32, 18, 34, 18]
+    grp_widths = [24, 36, 18, 36, 18]
     for i, w in enumerate(grp_widths, start=1):
         ws_grp.column_dimensions[get_column_letter(i)].width = w
 
     # 3. デバイス保有確認シート
     ws_dev = wb.create_sheet(title="デバイス保有確認")
-    ws_dev.append(["デバイス名", "保有台数", "延べ利用グループ数"])
+    ws_dev.append(["デバイス名", "保有台数", "割当PC数"])
     for col_idx in range(1, 4):
         cell = ws_dev.cell(row=1, column=col_idx)
         cell.fill = HEADER_FILL
@@ -421,10 +468,10 @@ def export_output_excel(
         cell.border = BORDER
 
     for r_idx, (dev_name, count) in enumerate(devices.items(), start=2):
-        used_groups = sum(
-            1 for g in group_rows if dev_name in g["devices"].split(",")
+        used_pcs = sum(
+            1 for p in pc_rows if dev_name in p["devices"].split(",")
         )
-        ws_dev.append([dev_name, count, used_groups])
+        ws_dev.append([dev_name, count, used_pcs])
         fill = ZEBRA_FILL if r_idx % 2 == 0 else WHITE_FILL
         for c_idx in range(1, 4):
             cell = ws_dev.cell(row=r_idx, column=c_idx)
@@ -435,7 +482,7 @@ def export_output_excel(
 
     ws_dev.column_dimensions["A"].width = 20
     ws_dev.column_dimensions["B"].width = 14
-    ws_dev.column_dimensions["C"].width = 22
+    ws_dev.column_dimensions["C"].width = 16
 
     wb.save(output_path)
 
@@ -451,7 +498,7 @@ def main():
         "-o", "--output", default="output_schedule.xlsx", help="出力Excelファイルパス"
     )
     parser.add_argument(
-        "-p", "--pcs", type=int, default=None, help="使用するPC台数（例: 2）"
+        "-p", "--pcs", type=int, default=None, help="使用するPC台数（例: 4）"
     )
     parser.add_argument(
         "-d", "--deadline", type=str, default=None, help="完了日 YYYY-MM-DD（例: 2026-12-31）"
@@ -467,19 +514,28 @@ def main():
         num_pcs, target_limit_sec, deadline_dt, start_dt = resolve_pcs_and_validate(
             tasks, devices, args.pcs, args.deadline, args.start
         )
-        group_rows, pc_rows, makespan_sec = simulate_assignment(tasks, num_pcs, devices)
+        group_rows, pc_rows, makespan_sec, warnings = simulate_assignment(
+            tasks, num_pcs, devices
+        )
     except ValueError as e:
         print(str(e), file=sys.stderr)
         sys.exit(1)
 
-    est_end_dt = start_dt + datetime.timedelta(seconds=makespan_sec)
-    print(f"タスク数: {len(tasks)}件 / 採用PC台数: {num_pcs}台 / 最短終了所要時間: {format_seconds(makespan_sec)} (目安完了日: {est_end_dt.strftime('%Y-%m-%d')})")
-    if deadline_dt:
-        print(f"目標完了日: {deadline_dt.strftime('%Y-%m-%d')} (上限: {format_seconds(target_limit_sec)})")
+    for w in warnings:
+        print(f"[警告] {w}", file=sys.stderr)
 
-    export_output_excel(
-        args.output, group_rows, pc_rows, devices, target_limit_sec, deadline_dt
+    est_end_dt = start_dt + datetime.timedelta(seconds=makespan_sec)
+    print(
+        f"タスク数: {len(tasks)}件 / 採用PC台数: {num_pcs}台 / "
+        f"最短終了所要時間: {format_seconds(makespan_sec)} (目安完了日: {est_end_dt.strftime('%Y-%m-%d')})"
     )
+    if deadline_dt:
+        print(
+            f"目標完了日: {deadline_dt.strftime('%Y-%m-%d')} "
+            f"(上限: {format_seconds(target_limit_sec)})"
+        )
+
+    export_output_excel(args.output, group_rows, pc_rows, devices, target_limit_sec)
     print(f"スケジュールを出力しました: {args.output}")
 
 
