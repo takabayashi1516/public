@@ -191,7 +191,7 @@ def initialize_pc_buckets(
 
   configured_names = list(pc_configs.keys())
   for i in range(num_pcs):
-    pc_id = configured_names[i] if i < len(configured_names) else f"PC{i+1}"
+    pc_id = configured_names[i] if i < len(configured_names) else f"TG{i+1}"
     fixed = pc_id in pc_configs
     dev_set = set(pc_configs[pc_id]) if fixed else set()
     buckets.append({
@@ -243,7 +243,8 @@ def would_exceed_capacity(
   for dev in extra_devs:
     cap = devices.get(dev)
     if cap is None:
-      continue
+      raise ValueError(f"未登録のデバイスです: {dev}")
+      # continue
     if dev not in pc_buckets[target_idx]["device_set"]:
       used = sum(1 for p in pc_buckets if dev in p["device_set"])
       if used + 1 > cap:
@@ -730,8 +731,8 @@ def export_output_excel(
   ws_pc.title = "PCサマリー"
   headers_pc = [
       "PC",
-      "接続デバイスセット",
-      "タスクグループリスト",
+      "接続Devices",
+      "TGリスト",
       "割当タスク数",
       "合計所要時間",
       "合計時間(h)",
@@ -751,7 +752,7 @@ def export_output_excel(
   for r_idx, row in enumerate(pc_rows, start=2):
     hours_val = round(row["total_sec"] / 3600, 2)
     vals = [
-        row["pc"],
+        row["pc"].replace("TG", "PC"),
         row["devices"],
         row["groups"],
         row["task_count"],
@@ -795,12 +796,12 @@ def export_output_excel(
 
   ws_grp = wb.create_sheet(title="タスクグループ詳細")
   headers_grp = [
-      "PC（タスクグループ）",
-      "タスクリスト",
+      "(T)ask(G)roup",
+      "TaskList",
       "合計所要時間",
-      "PC接続デバイスセット",
-      "バッチ内利用デバイス",
-      "各タスク連続実行",
+      "接続Devices",
+      "TG利用Devices",
+      "連続実行",
   ]
   ws_grp.append(headers_grp)
   for col_idx in range(1, len(headers_grp) + 1):
